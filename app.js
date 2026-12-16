@@ -664,15 +664,16 @@ function letterSheet(ex){
   var body=edit?ex.body:'';
   var w=openSheet('<h2>'+(edit?'Edit letter':'A letter for '+esc(other()))+'</h2>'+
     '<div class="seg" role="group" aria-label="Type"><button type="button" data-act="lt-type" data-v="moment" aria-pressed="'+(type==='moment')+'"'+(edit?' disabled':'')+'>Open when…</button><button type="button" data-act="lt-type" data-v="date" aria-pressed="'+(type==='date')+'"'+(edit?' disabled':'')+'>Open on a date</button></div>'+
-    '<div class="field"><label for="f-label" class="muted">On the envelope (up to 60 characters)</label><input id="f-label" maxlength="60" value="'+esc(edit?ex.label:'')+'"></div>'+
+    '<div class="field"><label for="f-label" class="muted">On the envelope (up to 60 characters)</label><input id="f-label" maxlength="60" value="'+esc(edit?ex.label:'')+'"><span class="muted" id="lcnt" style="text-align:right">'+(edit?ex.label.length:0)+' / 60</span></div>'+
     '<div class="chips" id="lt-chips"></div>'+
     '<div id="lt-when"'+(type==='date'?'':' hidden')+'><div class="two"><div class="field"><label for="f-date">Opens on</label><input id="f-date" type="date" value="'+esc(dt)+'"></div><div class="field"><label for="f-time">Time (optional)</label><input id="f-time" type="time" value="'+esc(tm)+'"></div></div><p class="muted" style="font-size:13px">In '+esc(other())+'’s time ('+(other()==='Janice'?'Jakarta':'Singapore')+'). It stays sealed until then.</p></div>'+
     '<div class="swatches" id="lt-colours" role="group" aria-label="Envelope colour">'+LETTER_COLOURS.map(function(c){return '<button type="button" class="sw sw-'+c+'" data-act="lt-colour" data-v="'+c+'" aria-pressed="'+(c===colour)+'" aria-label="'+c+' envelope"></button>'}).join('')+'</div>'+
-    '<div class="field"><label for="f-body" class="muted">Your letter (up to 2000 characters)</label><textarea id="f-body" maxlength="2000" style="min-height:160px">'+esc(body)+'</textarea><span class="muted" id="cnt" style="text-align:right">'+body.length+' / 2000</span></div>'+
+    '<div class="field"><label for="f-body" class="muted">Your letter (up to 10,000 characters)</label><textarea id="f-body" maxlength="10000" style="min-height:260px">'+esc(body)+'</textarea><span class="muted" id="cnt" style="text-align:right">'+body.length+' / 10000</span></div>'+
     '<div class="btns"><button class="btn ghost" data-act="close">Cancel</button><button class="btn" data-act="lt-save" data-id="'+(edit?esc(ex.id):'')+'">'+(edit?'Save':'Seal it 💌')+'</button></div>');
   w.dataset.type=type;w.dataset.colour=colour;
   renderLetterChips(w);
-  $('#f-body',w).addEventListener('input',function(e){$('#cnt',w).textContent=e.target.value.length+' / 2000'});
+  $('#f-body',w).addEventListener('input',function(e){$('#cnt',w).textContent=e.target.value.length+' / 10000'});
+  $('#f-label',w).addEventListener('input',function(e){$('#lcnt',w).textContent=e.target.value.length+' / 60'});
 }
 function appView(){
   var body={home:homeView,countdowns:countdownsView,list:listView,letters:lettersView,games:gamesView,settings:settingsView}[S.tab]();
@@ -1060,7 +1061,7 @@ var actions={
   },
   'lt-suggest':function(el){
     var s=ltSugg[+el.dataset.i],w=$('.sheet-back');if(!s||!w)return;
-    $('#f-label',w).value=s.label;
+    $('#f-label',w).value=s.label;$('#lcnt',w).textContent=s.label.length+' / 60';
     if(s.date)$('#f-date',w).value=s.date;
   },
   'lt-save':function(el){
