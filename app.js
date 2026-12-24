@@ -10,10 +10,12 @@ var CFG={
   bday:{Vincent:bd((AC.birthdays||{}).Vincent||'02-01'),Janice:bd((AC.birthdays||{}).Janice||'04-23')},
   arrive:Date.parse((AC.trip||{}).arrive||'2026-12-03T12:25:00+07:00'),
   leave:Date.parse((AC.trip||{}).leave||'2026-12-22T14:15:00+07:00'),
+  anniv:String(AC.anniversary||'2026-12-13').split('-').map(Number),
   tz:AC.timezones||{Vincent:'Asia/Singapore',Janice:'Asia/Jakarta'},
   tzOff:{SG:'+08:00',JKT:'+07:00'}
 };
 CFG.tripDays=Math.round((CFG.leave-CFG.arrive)/86400000);
+var PING_COOLDOWN_MS=30000;
 var MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 var EMOJIS=['🎂','✈️','🏠','🎉','💌','🎬','🍜','🌸','🐱','🎁','📅','🏖️','⛰️','🎤','🧋','❤️'];
 
@@ -61,7 +63,7 @@ function motionOff(){return reduced()||!!(window.matchMedia&&matchMedia('(prefer
 /* ---------- state ---------- */
 var S={
   db:null,dbState:'loading',booted:false,
-  countdowns:[],plans:[],notes:[],game:null,gameFx:0,play:'menu',cq:[],pushOn:false,pushWho:'',pingAt:0,prefs:(function(){try{return JSON.parse(store.get('vj_prefs')||'{}')||{}}catch(e){return {}}})(),notesLoaded:false,letters:[],lettersLoaded:false,checkins:[],ciLoaded:false,ciBusy:false,ciFailed:'',ciAsked:'',mood:null,
+  countdowns:[],plans:[],notes:[],game:null,gameFx:0,play:'menu',cq:[],pushOn:false,pushWho:'',pingAt:+(store.get('vj_pingat')||0)||0,lastPing:null,prefs:(function(){try{return JSON.parse(store.get('vj_prefs')||'{}')||{}}catch(e){return {}}})(),notesLoaded:false,letters:[],lettersLoaded:false,checkins:[],ciLoaded:false,ciBusy:false,ciFailed:'',ciAsked:'',mood:null,
   pending:'',authChecked:false,signing:false,loginErr:'',uid:null,sessionOn:false,
   me:null,
   tab:'home',editList:false,entered:'',
@@ -84,7 +86,8 @@ function myTz(){return CFG.tz[S.me]||'Asia/Singapore'}
 function other(){return S.me==='Vincent'?'Janice':'Vincent'}
 
 /* ---------- derived dates ---------- */
-function today(){return ymd(Date.now(),'Asia/Jakarta')}
+var FAKE=(function(){var m=/[?&]fakedate=(\d{4})-(\d{2})-(\d{2})(?:&|$)/.exec(location.search);return m?[+m[1],+m[2],+m[3]]:null})();
+function today(){return FAKE||ymd(Date.now(),'Asia/Jakarta')}
 function todayIdx(){var t=today();return dayIdx(t[0],t[1],t[2])}
 function startIdx(){return dayIdx(CFG.start[0],CFG.start[1],CFG.start[2])}
 function dayNumber(){return todayIdx()-startIdx()+1}
@@ -111,6 +114,22 @@ function milestones(){
 function nextMilestone(){
   var ti=todayIdx(),m=milestones();
   for(var i=0;i<m.length;i++){if(m[i].idx>=ti)return {label:m[i].label,diff:m[i].idx-ti}}
+  return null;
+}
+/* Together since (official date) and monthsaries, always counted in Jakarta days. */
+function annivIdx(){return dayIdx(CFG.anniv[0],CFG.anniv[1],CFG.anniv[2])}
+function monthsaryLabel(n){
+  if(n<12)return n+'-month';
+  var y=Math.floor(n/12),m=n%12;
+  return (y===1?'1 year':y+' years')+(m?' '+(m===1?'1 month':m+' months'):'');
+}
+/* The first monthsary on or after today: {n: how many months, diff: days away (0 = today)} */
+function nextMonthsary(skipToday){
+  var ti=todayIdx()+(skipToday?1:0);
+  for(var k=1;k<=1200;k++){
+    var idx=dayIdx(CFG.anniv[0],CFG.anniv[1]+k,CFG.anniv[2]);
+    if(idx>=ti)return {n:k,diff:idx-ti};
+  }
   return null;
 }
 function upcoming(){
@@ -172,7 +191,7 @@ function startIntro(){
   setTimeout(function(){el.remove()},INTRO_TOTAL_MS);
 }
 function pingArrived(from){
-  toast(from+' sent you a ping 💗');
+  toast(from+' is thinking of you ❤');
   if(motionOff())return;
   fxAdd('pingpulse','',2000);
   fxAdd('bigheart','💗',2000);
@@ -184,7 +203,18 @@ function checkPings(){
     if(!res||res.error||!res.data||!res.data.length)return;
     var last=res.data[res.data.length-1];
     S.pingSeen=last.created_at;
+    S.lastPing={from:last.from_name,at:last.created_at};
     pingArrived(last.from_name);
+    if(S.tab==='home')render();
+  }).catch(function(){});
+}
+
+function loadLastPing(){
+  if(!sb||!S.me||!isUnlocked()||CFG.names.indexOf(S.me)<0)return;
+  Promise.resolve(sb.from('pings').select('from_name,created_at').eq('kind','ping').neq('from_name',S.me).order('created_at',{ascending:false}).limit(1)).then(function(res){
+    if(!res||res.error||!res.data)return;
+    var r=res.data[0],nw=r?{from:r.from_name,at:r.created_at}:null;
+    if(JSON.stringify(nw)!==JSON.stringify(S.lastPing)){S.lastPing=nw;if(S.tab==='home')render()}
   }).catch(function(){});
 }
 
@@ -247,12 +277,12 @@ function startSession(){
   S.sessionOn=true;S.dbState='loading';S.booted=false;
   var slow=setTimeout(function(){if(S.dbState==='loading'){S.dbState='slow';render()}},10000);
   Promise.all(TABLES.map(load)).then(function(){clearTimeout(slow)});
-  loadLetters();
+  loadLetters();loadLastPing();
   TABLES.forEach(function(t){
     sb.channel('rt-'+t).on('postgres_changes',{event:'*',schema:'public',table:t},function(){load(t)}).subscribe();
   });
   sb.channel('rt-pings').on('postgres_changes',{event:'INSERT',schema:'public',table:'pings'},function(){checkPings()}).subscribe();
-  sessionTimers.push(setInterval(function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters()}},30000));
+  sessionTimers.push(setInterval(function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters();loadLastPing()}},30000));
   sessionTimers.push(setInterval(checkPings,10000));
 }
 function stopSession(){
@@ -261,7 +291,7 @@ function stopSession(){
   try{if(sb)sb.removeAllChannels()}catch(e){}
   S.uid=null;S.me=null;S.booted=false;S.dbState='loading';
   S.countdowns=[];S.plans=[];S.notes=[];S.letters=[];S.lettersLoaded=false;S.checkins=[];S.cq=[];S.game=null;S.notesLoaded=false;S.ciLoaded=false;
-  S.pushOn=false;S.pushWho='';S.pingSeen=0;S.introDone=false;S.tab='home';S.editList=false;
+  S.pushOn=false;S.pushWho='';S.pingSeen=0;S.lastPing=null;S.introDone=false;S.tab='home';S.editList=false;
   var upd=document.getElementById('upd');if(upd)upd.remove();
 }
 /* Who is this account? Ask the profiles table (only the two allowed people have a row). */
@@ -304,7 +334,7 @@ function connect(){
   sb.auth.onAuthStateChange(function(ev){
     if(ev==='SIGNED_OUT')setTimeout(function(){if(S.me||S.sessionOn){stopSession();render()}},0);
   });
-  document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters();checkPings();markRead()}});
+  document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters();checkPings();loadLastPing();markRead()}});
   window.addEventListener('focus',function(){if(S.sessionOn)markRead()});
   if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',function(e){if(e.data&&e.data.type==='vj-read'&&S.sessionOn)markRead(true)});
   Promise.resolve(sb.auth.getSession()).then(function(r){
@@ -335,6 +365,36 @@ function heroCard(){
   var n=upcoming()[0];
   return '<section class="hero" aria-label="Until next time">'+FLOWER+'<h2>Until next time</h2>'+
     (n?'<p class="label">'+esc(n.emoji)+' '+esc(n.title)+'</p>'+dhmsTiles(n.ts):'<p class="sub">No countdown yet.</p><p style="margin-top:10px"><button class="btn" data-act="tab" data-v="countdowns">Add one</button></p>')+'</section>';
+}
+function fakeNote(){return FAKE?'<div class="card flat muted">Test date: '+FAKE.join('-')+' (display only, nothing is sent)</div>':''}
+function heartLabel(){return Date.now()-S.pingAt<PING_COOLDOWN_MS?'Sent just now':'Send '+other()+' a ❤'}
+function paintHeart(){
+  var b=$('#heartbtn');if(!b)return;
+  var cool=Date.now()-S.pingAt<PING_COOLDOWN_MS;
+  b.classList.toggle('cool',cool);
+  var l=b.querySelector('.hb-l');if(l&&l.textContent!==heartLabel())l.textContent=heartLabel();
+}
+function pingLine(){
+  var lp=S.lastPing;
+  return lp?esc(lp.from)+' sent you a ❤ '+ago(lp.at):esc(other())+' gets a little notification';
+}
+function heartCard(){
+  var off=!S.db;
+  return '<div class="card heartcard"><button id="heartbtn" class="heartbtn'+(Date.now()-S.pingAt<PING_COOLDOWN_MS?' cool':'')+'" data-act="ping"'+(off?' disabled':'')+' aria-label="Send '+esc(other())+' a heart">'+
+    '<span class="hb-h" aria-hidden="true">❤</span><span class="hb-l">'+heartLabel()+'</span></button>'+
+    '<p class="muted pingline" id="pingline" aria-live="polite">'+pingLine()+'</p></div>';
+}
+function togetherCard(){
+  var d=todayIdx()-annivIdx(),nm=nextMonthsary(true);
+  var ad=new Date(Date.UTC(CFG.anniv[0],CFG.anniv[1]-1,CFG.anniv[2])).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+  var head=d>=0?'<b>Together since '+ad+' – '+(d===0?'today we became official':plural(d,'day'))+' ❤</b>':'<b>Official on '+ad+' – in '+plural(-d,'day')+' ❤</b>';
+  return '<div class="card"><p class="label">Together</p><p style="font-size:19px;margin-top:2px">'+head+'</p>'+
+    (nm?'<p class="muted" style="font-weight:700;margin-top:4px">Next monthsary in '+plural(nm.diff,'day')+' · '+esc(monthsaryLabel(nm.n))+'</p>':'')+'</div>';
+}
+function monthsaryBanner(){
+  var nm=nextMonthsary();
+  if(!nm||nm.diff!==0)return '';
+  return '<div class="banner" role="status">Happy '+esc(monthsaryLabel(nm.n))+', Vincent &amp; Janice ❤</div>';
 }
 function dayCard(){
   var n=dayNumber();
@@ -424,6 +484,21 @@ function maybeCheckIn(){
   if(S.ciFailed===id||S.ciAsked===id||store.get('vj_ciskip_'+S.me)===t.key||S.checkins.some(function(c){return c.id===id}))return;
   if(showPop('greet',greetHtml()))S.ciAsked=id;
 }
+/* ---------- Christmas popup: once per person, on 25 Dec (Jakarta date). Text lives in config.js. ---------- */
+function xmasText(){
+  var m=(AC.christmas||{})[S.me];
+  if(m)return String(m);
+  return S.me==='Janice'?'Merry Christmas, my love. However far apart we are today, you are in my heart. I am so lucky to have you. ❤':'Merry Christmas! Janice is thinking of you today. ❤';
+}
+function maybeChristmas(){
+  var t=today();
+  if(!S.me||CFG.names.indexOf(S.me)<0||t[1]!==12||t[2]!==25)return;
+  var key='vj_xmas_'+t[0]+'_'+S.me;
+  if(store.get(key)==='1')return;
+  var shown=showPop('xmas','<h2>Merry Christmas, '+esc(S.me)+' 🎄</h2><div class="bigmood" aria-hidden="true">🎁</div><div class="note"><p>'+esc(xmasText())+'</p></div>'+
+    '<div class="btns"><button class="btn" data-act="xmas-ok">Merry Christmas ❤</button></div>');
+  if(shown)burst(['🎄','❄️','✨','🎁','⭐','❤'],36);
+}
 function latestMoodOf(who){
   var best=null;
   S.checkins.forEach(function(c){if(c.who===who&&(c.mood||c.note)&&(!best||c.day>best.day))best=c});
@@ -458,7 +533,7 @@ function noteBlock(from){
 function notesCard(){
   var hist=S.notes.filter(function(n){return n!==latestNote(n.from)});
   var canWrite=!!S.db;
-  return '<div class="card"><div class="sec-title"><h2>Notes</h2><div style="display:flex;gap:8px"><button class="btn ghost small" data-act="ping"'+(canWrite?'':' disabled')+'>Ping 💗</button><button class="btn small" data-act="note"'+(canWrite?'':' disabled')+'>Write a note</button></div></div><div class="stack">'+
+  return '<div class="card"><div class="sec-title"><h2>Notes</h2><div style="display:flex;gap:8px"><button class="btn small" data-act="note"'+(canWrite?'':' disabled')+'>Write a note</button></div></div><div class="stack">'+
     noteBlock(other())+noteBlock(S.me)+'</div>'+
     (hist.length?'<details style="margin-top:8px"><summary>Older notes ('+hist.length+')</summary><div class="stack">'+hist.map(function(n){
       return '<div class="note"><div class="note-head"><span class="label">'+esc(n.from)+' · '+ago(n.createdAt)+'</span>'+noteActs(n)+'</div><p>'+esc(n.text)+'</p></div>'}).join('')+'</div></details>':'')+'</div>';
@@ -475,7 +550,7 @@ function syncBanner(){
   return '';
 }
 function homeView(){
-  return syncBanner()+milestoneCard()+heroCard()+dayCard()+bdayCards()+clocksCard()+gameNudge()+checkinCard()+notesCard()+miniCountdowns();
+  return syncBanner()+fakeNote()+milestoneCard()+monthsaryBanner()+heroCard()+heartCard()+dayCard()+togetherCard()+bdayCards()+clocksCard()+gameNudge()+checkinCard()+notesCard()+miniCountdowns();
 }
 function cdRow(c,controls){
   return '<div class="row"><span class="em">'+esc(c.emoji)+'</span><div class="mid"><b>'+esc(c.title)+'</b><small>added by '+esc(c.addedBy)+' · '+new Date(c.ts).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:c.tz==='JKT'?'Asia/Jakarta':'Asia/Singapore',hour:c.time?'2-digit':undefined,minute:c.time?'2-digit':undefined})+(c.time?' '+esc(c.tz):'')+'</small></div>'+
@@ -837,6 +912,7 @@ function render(){
   if($('.banner')&&!S.confettiDone.ms){S.confettiDone.ms=1;confetti()}
   if($('.here')&&!S.confettiDone.here){S.confettiDone.here=1;confetti()}
   if(S.tab==='games'&&S.game&&S.game.winner===S.me&&S.gameFx!==S.game.upd){S.gameFx=S.game.upd;confetti()}
+  maybeChristmas();
   maybeCheckIn();
   checkOtherMood();
   checkNewNote();
@@ -900,6 +976,8 @@ function tick(){
   maybeShowUpdate();
   if(renderKey()!==S.rendered){render();return}
   maybeOnboard();
+  paintHeart();
+  var pl=$('#pingline');if(pl&&pl.innerHTML!==pingLine())pl.innerHTML=pingLine();
   var now=Date.now();
   $$('.tiles[data-target]').forEach(function(t){
     var p=parts(+t.dataset.target-now);
@@ -976,12 +1054,16 @@ var actions={
   who:function(el){S.pending=el.dataset.v;S.entered='';S.loginErr='';render()},
   theme:function(el){store.set('vj_theme',el.dataset.v);applyTheme();render()},
   ping:function(el){
-    if(!sb)return;
-    var now=Date.now(),r=el.getBoundingClientRect(),px=r.left+r.width/2,py=r.top;
-    if(now-S.pingAt<8000){toast('One ping at a time 💗');return}
-    S.pingAt=now;
-    guard(sb.from('pings').insert({id:uid(),from_name:S.me,user_id:S.uid,kind:'ping',text:'',created_at:now}),'Could not send the ping.').then(function(ok){
-      if(ok){toast('Ping sent 💗');floatHearts(px,py)}
+    if(!sb||!S.db)return;
+    var now=Date.now();
+    if(now-S.pingAt<PING_COOLDOWN_MS){toast('Sent just now ❤');return}
+    if(navigator.onLine===false){toast('You are offline. Try again when you are connected.');return}
+    var r=el.getBoundingClientRect(),px=r.left+r.width/2,py=r.top,prev=S.pingAt;
+    S.pingAt=now;store.set('vj_pingat',String(now));paintHeart();
+    setTimeout(paintHeart,PING_COOLDOWN_MS+100);
+    guard(sb.from('pings').insert({id:uid(),from_name:S.me,user_id:S.uid,kind:'ping',text:'',created_at:now}),'Could not send. Check your connection and try again.').then(function(ok){
+      if(ok){toast('Sent to '+other()+' ❤');floatHearts(px,py)}
+      else{S.pingAt=prev;store.set('vj_pingat',String(prev));paintHeart()}
     });
   },
   pref:function(el){
@@ -1020,6 +1102,7 @@ var actions={
     burst(['💗','🩷','💖'],14,r.left+r.width/2,r.top);
   },
   'mood-skip':function(){markCiDone();closePop()},
+  'xmas-ok':function(){var t=today();if(!FAKE)store.set('vj_xmas_'+t[0]+'_'+S.me,'1');closePop();render()},
   'cio-ok':function(el){store.set('vj_seenci_'+S.me,el.dataset.id);closePop();render()},
   'cio-note':function(el){store.set('vj_seenci_'+S.me,el.dataset.id);closePop();noteSheet()},
   'upd-refresh':function(){location.reload()},

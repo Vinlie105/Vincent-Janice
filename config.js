@@ -2,6 +2,13 @@
 window.APP_CONFIG = {
   names: ["Vincent", "Janice"],
   startDate: "2026-10-16",
+  // The day we became official. Monthsaries fall on this day of each month (Jakarta time).
+  anniversary: "2026-12-13",
+  // Christmas popup text (shown once on 25 Dec). Edit these lines to say it in your own words.
+  christmas: {
+    Janice: "Merry Christmas, my love. However far apart we are today, you are in my heart. I am so lucky to have you. ❤",
+    Vincent: "Merry Christmas! Janice is thinking of you today. ❤"
+  },
   birthdays: { Vincent: "02-01", Janice: "03-23" },
   trip: {
     arrive: "2026-12-03T12:25:00+07:00",

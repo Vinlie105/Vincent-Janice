@@ -70,6 +70,17 @@ button{font:inherit;color:inherit;cursor:pointer}
 .tile span{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--fg)}
 .sub{margin-top:10px;font-weight:700}
 
+.heartcard{display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 16px}
+.heartbtn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;width:100%;max-width:340px;min-height:104px;border:0;border-radius:30px 30px 30px 10px;background:var(--btn);color:var(--on-btn);font-weight:800;font-size:17px;box-shadow:0 8px 20px var(--shadow);transition:transform .15s,opacity .2s;-webkit-tap-highlight-color:transparent}
+.heartbtn .hb-h{font-size:48px;line-height:1;display:block}
+.heartbtn:active:not(:disabled){transform:scale(.96)}
+.heartbtn:not(.cool):not(:disabled) .hb-h{animation:hbpulse 2.4s ease-in-out infinite}
+.heartbtn.cool{opacity:.7}
+.heartbtn:focus-visible{outline:3px solid var(--fg);outline-offset:3px}
+.pingline{font-weight:700;text-align:center}
+@keyframes hbpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}
+@media (prefers-reduced-motion:reduce){.heartbtn .hb-h{animation:none!important}}
+:root[data-motion="reduced"] .heartbtn .hb-h{animation:none!important}
 .daycard{display:flex;align-items:center;gap:14px;width:100%;text-align:left;border:0;position:relative}
 .daynum{font-family:var(--display);font-weight:700;font-size:76px;line-height:.9;color:var(--red)}
 .daycard .txt{display:flex;flex-direction:column;gap:2px;min-width:0}
