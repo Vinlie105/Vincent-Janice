@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://fpfeswlsyxqsslqpgbph.supabase.co wss://fpfeswlsyxqsslqpgbph.supabase.co; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://fpfeswlsyxqsslqpgbph.supabase.co wss://fpfeswlsyxqsslqpgbph.supabase.co; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Vincent & Janice</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -81,6 +81,27 @@ button{font:inherit;color:inherit;cursor:pointer}
 @keyframes hbpulse{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}
 @media (prefers-reduced-motion:reduce){.heartbtn .hb-h{animation:none!important}}
 :root[data-motion="reduced"] .heartbtn .hb-h{animation:none!important}
+.boothcard .sec-title{margin-bottom:6px}
+.bround{display:flex;flex-direction:column;gap:10px}
+.bstrip{width:100%;max-width:340px;align-self:center;border-radius:12px;box-shadow:0 8px 22px var(--shadow);background:#FFE3EE}
+.bdev{text-align:center;padding:24px 0}
+.bcam{position:fixed;inset:0;z-index:90;background:#150a12;color:#fff;display:flex;flex-direction:column;align-items:center;gap:10px;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom))}
+.bcam .bstage{position:relative;flex:1;min-height:0;width:100%;max-width:520px;display:flex;align-items:center;justify-content:center}
+.bcam .bstage[hidden]{display:none}
+.bvideo{height:100%;max-width:100%;aspect-ratio:3/4;object-fit:cover;transform:scaleX(-1);border-radius:22px;background:#000}
+.bcount{position:absolute;font-size:132px;font-weight:800;line-height:1;text-shadow:0 4px 24px rgba(0,0,0,.6);pointer-events:none}
+.bflash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;border-radius:22px}
+.bflash.go{animation:bflash .35s ease-out}
+@keyframes bflash{0%{opacity:.9}100%{opacity:0}}
+.bpose{font-size:22px;font-weight:800;text-align:center;min-height:28px}
+.bthumbs{display:flex;gap:8px;justify-content:center;min-height:64px}
+.bthumbs img{height:64px;aspect-ratio:3/4;object-fit:cover;border-radius:10px}
+.bthumbs.big{flex:1;min-height:0;flex-wrap:wrap;align-content:center;max-width:520px}
+.bthumbs.big img{height:auto;width:calc(50% - 4px);max-height:36vh}
+.bbtns{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+.bcam .btn.ghost{color:#fff}
+@media (prefers-reduced-motion:reduce){.bflash.go{animation:none}}
+:root[data-motion="reduced"] .bflash.go{animation:none}
 .daycard{display:flex;align-items:center;gap:14px;width:100%;text-align:left;border:0;position:relative}
 .daynum{font-family:var(--display);font-weight:700;font-size:76px;line-height:.9;color:var(--red)}
 .daycard .txt{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -336,6 +357,7 @@ details summary{cursor:pointer;font-weight:800;padding:6px 0}
 <script src="config.js"></script>
 <script src="questions.js"></script>
 <script src="games.js"></script>
+<script src="booth.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js" integrity="sha384-0w2KAL2YHP6wKOkUDzkCDGgVvfmHnj02DHeQ6XcHOgTfFsGyonKOpShMH1x6nk9o" crossorigin="anonymous"></script>
 <script src="app.js"></script>
 </body>

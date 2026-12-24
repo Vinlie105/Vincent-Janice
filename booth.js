@@ -1,0 +1,415 @@
+// booth.js: the photobooth.
+// Each person takes 4 photos on their own phone (3-2-1 countdown, a pose prompt for each). Nothing leaves the
+// phone until that person taps "Send". When both halves are in, the phone joins them into one strip.
+// Photos live in the private Supabase bucket `booth`; rows in booth_rounds / booth_shots say what belongs to what.
+(function () {
+  'use strict';
+
+  var BUCKET = 'booth';
+  var SHOTS = 4;
+  var POSES = ['Big smile 😊', 'Silly face 🤪', 'Blow a kiss 😘', 'Heart hands 🫶'];
+  var PHOTO = { w: 600, h: 800, quality: 0.85 };          // what each phone uploads (3:4 portrait)
+  var STRIP = { w: 420, h: 560, pad: 32, gap: 16, foot: 96 }; // how big each photo is on the finished strip
+  var COUNT_FROM = 3;
+  var COUNT_STEP_MS = 900;
+  var BETWEEN_SHOTS_MS = 700;
+  var AUTO_COMPOSE = 6;        // build this many newest strips on their own; older ones when opened
+  var DELETE_ARM_MS = 4000;
+
+  function create(ctx) {
+    var S = ctx.S;
+    var esc = ctx.esc;
+    var toast = ctx.toast;
+    var B = { rounds: [], shots: [], state: 'idle', urls: {}, blobs: {}, busy: {}, failed: {}, sig: '', rsig: {}, armed: '', gen: 0 };
+    var loadSeq = 0;
+    var cam = null;
+
+    function client() { return ctx.sb(); }
+    function mineLeft() { return S.me === ctx.names[0]; }
+    function byId(id) { return B.rounds.filter(function (r) { return r.id === id; })[0]; }
+    function rerender() { if (S.tab === 'booth' || S.tab === 'home') ctx.render(); }
+
+    /* ---------- data ---------- */
+    function load() {
+      var c = client();
+      if (!c || !S.sessionOn) return Promise.resolve();
+      var my = ++loadSeq;
+      return Promise.resolve(c.from('booth_rounds').select('id,created_by,created_at').is('deleted_at', null)
+        .order('created_at', { ascending: false }).limit(40)).then(function (r) {
+        if (r.error) throw r.error;
+        var rounds = r.data || [];
+        if (!rounds.length) return { rounds: rounds, shots: [] };
+        return Promise.resolve(c.from('booth_shots').select('round_id,user_id,n,path,created_at')
+          .in('round_id', rounds.map(function (x) { return x.id; }))).then(function (s) {
+          if (s.error) throw s.error;
+          return { rounds: rounds, shots: s.data || [] };
+        });
+      }).then(function (d) {
+        if (my !== loadSeq || !S.sessionOn) return; // an older answer, or logged out meanwhile
+        var rsig = {};
+        d.shots.forEach(function (x) { rsig[x.round_id] = (rsig[x.round_id] || '') + x.user_id + x.n + x.created_at + ';'; });
+        // a retake on the other phone changes a round's photos: forget the strip we built from the old ones
+        Object.keys(B.rsig).forEach(function (id) {
+          if (B.rsig[id] !== rsig[id]) { dropStrip(id); delete B.failed[id]; }
+        });
+        var sig = JSON.stringify([d.rounds.map(function (x) { return x.id; }), rsig]);
+        var first = B.state !== 'ready';
+        B.rounds = d.rounds; B.shots = d.shots; B.rsig = rsig; B.state = 'ready';
+        if (first || sig !== B.sig) { B.sig = sig; rerender(); }
+      }).catch(function () {
+        if (my === loadSeq && B.state !== 'ready') { B.state = 'unavailable'; rerender(); }
+      });
+    }
+
+    function dropStrip(id) {
+      if (B.urls[id]) { try { URL.revokeObjectURL(B.urls[id]); } catch (e) { /* ignore */ } }
+      delete B.urls[id]; delete B.blobs[id];
+    }
+
+    function reset() {
+      loadSeq++; B.gen++;
+      closeCam();
+      Object.keys(B.urls).forEach(function (k) { try { URL.revokeObjectURL(B.urls[k]); } catch (e) { /* ignore */ } });
+      B.rounds = []; B.shots = []; B.state = 'idle'; B.urls = {}; B.blobs = {}; B.busy = {}; B.failed = {}; B.sig = ''; B.rsig = {}; B.armed = '';
+    }
+
+    function summary(r) {
+      var mine = 0, theirs = 0;
+      B.shots.forEach(function (s) {
+        if (s.round_id !== r.id) return;
+        if (s.user_id === S.uid) mine++; else theirs++;
+      });
+      return { mine: mine >= SHOTS, theirs: theirs >= SHOTS };
+    }
+
+    function shotsOf(id, isMine) {
+      var list = B.shots.filter(function (s) { return s.round_id === id && ((s.user_id === S.uid) === isMine); });
+      list.sort(function (a, b) { return a.n - b.n; });
+      return list;
+    }
+
+    /* ---------- building a strip ---------- */
+    function loadImage(blob) {
+      return new Promise(function (resolve, reject) {
+        var url = URL.createObjectURL(blob), img = new Image();
+        img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('image')); };
+        img.src = url;
+      });
+    }
+
+    function fetchImage(shot) {
+      return client().storage.from(BUCKET).download(shot.path).then(function (res) {
+        if (res.error || !res.data) throw new Error('download');
+        return loadImage(res.data);
+      });
+    }
+
+    function drawStrip(id, left, right) {
+      var r = byId(id);
+      var W = STRIP.pad * 2 + STRIP.w * 2 + STRIP.gap;
+      var H = STRIP.pad * 2 + STRIP.h * SHOTS + STRIP.gap * (SHOTS - 1) + STRIP.foot;
+      var c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      var g = c.getContext('2d');
+      g.fillStyle = '#FFE3EE'; g.fillRect(0, 0, W, H);
+      for (var i = 0; i < SHOTS; i++) {
+        var y = STRIP.pad + i * (STRIP.h + STRIP.gap);
+        [[STRIP.pad, left[i]], [STRIP.pad + STRIP.w + STRIP.gap, right[i]]].forEach(function (p) {
+          g.fillStyle = '#FFFFFF'; g.fillRect(p[0] - 6, y - 6, STRIP.w + 12, STRIP.h + 12);
+          g.drawImage(p[1], p[0], y, STRIP.w, STRIP.h);
+        });
+      }
+      var date = new Date(r ? r.created_at : Date.now()).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
+      g.textAlign = 'center'; g.fillStyle = '#C2185B';
+      g.font = '700 38px Georgia, serif';
+      g.fillText(ctx.names[0] + ' & ' + ctx.names[1] + ' ❤', W / 2, H - STRIP.pad - 38);
+      g.font = '600 26px sans-serif';
+      g.fillText(date, W / 2, H - STRIP.pad - 4);
+      return new Promise(function (resolve, reject) {
+        c.toBlob(function (b) { if (b) resolve(b); else reject(new Error('blob')); }, 'image/jpeg', 0.9);
+      });
+    }
+
+    function compose(id) {
+      if (B.urls[id] || B.busy[id] || B.failed[id]) return;
+      var mine = shotsOf(id, true), theirs = shotsOf(id, false);
+      if (mine.length < SHOTS || theirs.length < SHOTS) return;
+      B.busy[id] = 1;
+      var gen = B.gen;
+      var left = mineLeft() ? mine : theirs, right = mineLeft() ? theirs : mine;
+      Promise.all(left.concat(right).map(fetchImage)).then(function (imgs) {
+        return drawStrip(id, imgs.slice(0, SHOTS), imgs.slice(SHOTS));
+      }).then(function (blob) {
+        if (gen !== B.gen || !byId(id)) return; // logged out or deleted while building
+        B.blobs[id] = blob; B.urls[id] = URL.createObjectURL(blob);
+      }).catch(function () {
+        if (gen === B.gen) B.failed[id] = 1;
+      }).then(function () { delete B.busy[id]; rerender(); });
+    }
+
+    /* ---------- views ---------- */
+    function card() {
+      var waiting = B.rounds.some(function (r) { var s = summary(r); return s.theirs && !s.mine; });
+      return '<div class="card boothcard"><div class="sec-title"><h2>Photobooth 📸</h2>' +
+        '<button class="btn small" data-act="tab" data-v="booth">Open</button></div>' +
+        '<p class="muted" style="font-weight:700">' +
+        (waiting ? esc(ctx.other()) + ' took a strip. Add your photos whenever you like 💗' : 'Take a strip together, even from far away.') + '</p></div>';
+    }
+
+    function roundHtml(r, index) {
+      var s = summary(r), other = esc(ctx.other());
+      var when = new Date(r.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Jakarta' });
+      var del = '<button class="btn ghost small" data-act="booth-del" data-id="' + esc(r.id) + '">' + (B.armed === r.id ? 'Tap again to delete' : 'Delete') + '</button>';
+      var body;
+      if (s.mine && s.theirs) {
+        if (B.urls[r.id]) {
+          body = '<img class="bstrip" alt="Photo strip of ' + esc(ctx.names[0]) + ' and ' + esc(ctx.names[1]) + ', ' + esc(when) + '" src="' + B.urls[r.id] + '">' +
+            '<div class="btns"><button class="btn small" data-act="booth-save" data-id="' + esc(r.id) + '">Save 📥</button>' + del + '</div>';
+        } else if (B.failed[r.id]) {
+          body = '<p class="muted">Could not build this one. <button class="btn ghost small" data-act="booth-retry" data-id="' + esc(r.id) + '">Try again</button></p>';
+        } else {
+          body = '<p class="muted bdev">Developing your strip… 📷</p>';
+          if (index < AUTO_COMPOSE || B.busy[r.id]) setTimeout(function () { compose(r.id); }, 0);
+          else body = '<p class="muted"><button class="btn ghost small" data-act="booth-retry" data-id="' + esc(r.id) + '">Show this strip</button></p>';
+        }
+      } else if (s.mine) {
+        body = '<p class="muted" style="font-weight:700">Your photos are in 💗 Waiting for ' + other + '’s whenever they’re ready.</p>' +
+          '<div class="btns"><button class="btn ghost small" data-act="booth-take" data-id="' + esc(r.id) + '">Retake mine</button>' + del + '</div>';
+      } else if (s.theirs) {
+        body = '<p class="muted" style="font-weight:700">' + other + ' took theirs 📸</p>' +
+          '<div class="btns"><button class="btn small" data-act="booth-take" data-id="' + esc(r.id) + '">Take mine</button>' + del + '</div>';
+      } else {
+        body = '<p class="muted">A new strip. Nobody has taken photos for it yet.</p>' +
+          '<div class="btns"><button class="btn small" data-act="booth-take" data-id="' + esc(r.id) + '">Take mine</button>' + del + '</div>';
+      }
+      return '<div class="card bround"><p class="label">' + esc(when) + '</p>' + body + '</div>';
+    }
+
+    function view() {
+      var h = '<header class="top"><h1>Photobooth <span class="amp">📸</span></h1><div class="top-end"><button class="btn ghost small" data-act="tab" data-v="home">Back</button></div></header>';
+      if (B.state === 'unavailable') {
+        return h + '<div class="card"><p>The photobooth is not switched on yet. It needs one more setup step on the database side.</p></div>';
+      }
+      h += '<div class="card"><p class="muted" style="font-weight:700">Four photos each, side by side. Your photos stay on your phone until you tap Send, and you can retake as often as you like.</p>' +
+        '<p style="margin-top:12px"><button class="btn" data-act="booth-new">New strip 📸</button></p></div>';
+      if (B.state !== 'ready') return h + '<p class="muted" style="text-align:center">Loading…</p>';
+      if (!B.rounds.length) return h + '<p class="muted" style="text-align:center">No strips yet. Start the first one 💗</p>';
+      return h + '<div class="stack">' + B.rounds.map(roundHtml).join('') + '</div>';
+    }
+
+    /* ---------- the camera ---------- */
+    function stopStream() {
+      if (cam && cam.stream) { cam.stream.getTracks().forEach(function (t) { t.stop(); }); cam.stream = null; }
+    }
+
+    function closeCam() {
+      if (!cam) return;
+      var c = cam;
+      c.token++;
+      stopStream();
+      if (c.el) c.el.remove();
+      c.urls.forEach(function (u) { URL.revokeObjectURL(u); });
+      document.body.style.overflow = '';
+      cam = null;
+    }
+
+    var opening = false;
+    function openCam(roundId) {
+      if (cam || opening) return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast('This phone cannot open the camera here.');
+        return;
+      }
+      opening = true;
+      navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false })
+        .then(function (stream) {
+          opening = false;
+          if (cam) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+          cam = { stream: stream, roundId: roundId || '', shots: [], urls: [], token: 0, phase: 'ready', el: null, sending: false };
+          buildCam();
+        }).catch(function () {
+          opening = false;
+          toast('Camera is blocked. Allow camera access in your phone settings, then try again.');
+        });
+    }
+
+    function buildCam() {
+      var el = document.createElement('div');
+      el.className = 'bcam'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'Photobooth camera');
+      el.innerHTML = '<div class="bstage"><video class="bvideo" playsinline muted autoplay></video><div class="bflash"></div>' +
+        '<div class="bcount" aria-live="assertive"></div></div>' +
+        '<div class="bpose" aria-live="polite"></div><div class="bthumbs"></div><div class="bbtns"></div>';
+      document.body.appendChild(el);
+      document.body.style.overflow = 'hidden';
+      cam.el = el;
+      var v = el.querySelector('video');
+      v.srcObject = cam.stream;
+      var p = v.play(); if (p && p.catch) p.catch(function () { /* autoplay is allowed for muted video */ });
+      el.addEventListener('click', function (e) {
+        var b = e.target.closest('[data-b]');
+        if (!b || !cam) return;
+        var a = b.dataset.b;
+        if (a === 'close') closeCam();
+        else if (a === 'start') run();
+        else if (a === 'send') send();
+        else if (a === 'retake') { var rid = cam.roundId; closeCam(); openCam(rid); }
+      });
+      paint();
+    }
+
+    function paint() {
+      if (!cam || !cam.el) return;
+      var el = cam.el, ph = cam.phase;
+      var btns = el.querySelector('.bbtns'), pose = el.querySelector('.bpose'), th = el.querySelector('.bthumbs'), stage = el.querySelector('.bstage');
+      stage.hidden = ph === 'review' || ph === 'sending';
+      th.innerHTML = cam.urls.map(function (u) { return '<img alt="" src="' + u + '">'; }).join('');
+      th.className = 'bthumbs' + (ph === 'review' || ph === 'sending' ? ' big' : '');
+      if (ph === 'ready') {
+        pose.textContent = 'Four photos. A countdown before each one.';
+        btns.innerHTML = '<button class="btn" data-b="start">Start 📸</button><button class="btn ghost" data-b="close">Close</button>';
+      } else if (ph === 'shooting') {
+        btns.innerHTML = '<button class="btn ghost" data-b="close">Stop</button>';
+      } else if (ph === 'review') {
+        pose.textContent = 'Happy with these?';
+        btns.innerHTML = '<button class="btn" data-b="send">Send 📸</button><button class="btn ghost" data-b="retake">Retake</button><button class="btn ghost" data-b="close">Discard</button>';
+      } else if (ph === 'sending') {
+        pose.textContent = 'Sending…';
+        btns.innerHTML = '';
+      }
+    }
+
+    function snap() {
+      var v = cam.el.querySelector('video');
+      var vw = v.videoWidth, vh = v.videoHeight;
+      var track = cam.stream && cam.stream.getVideoTracks()[0];
+      if (!vw || !vh || !track || track.readyState !== 'live' || track.muted) return Promise.reject(new Error('no video'));
+      var target = PHOTO.w / PHOTO.h, sw = vw, sh = vh;
+      if (vw / vh > target) sw = vh * target; else sh = vw / target;
+      var c = document.createElement('canvas');
+      c.width = PHOTO.w; c.height = PHOTO.h;
+      var g = c.getContext('2d');
+      g.translate(PHOTO.w, 0); g.scale(-1, 1); // mirrored, like a selfie
+      g.drawImage(v, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, PHOTO.w, PHOTO.h);
+      return new Promise(function (resolve, reject) {
+        c.toBlob(function (b) { if (b) resolve(b); else reject(new Error('blob')); }, 'image/jpeg', PHOTO.quality);
+      });
+    }
+
+    function run() {
+      if (!cam || cam.phase === 'shooting') return;
+      var tok = ++cam.token, i = 0;
+      cam.shots = []; cam.urls.forEach(function (u) { URL.revokeObjectURL(u); }); cam.urls = [];
+      cam.phase = 'shooting'; paint();
+      var pose = cam.el.querySelector('.bpose'), count = cam.el.querySelector('.bcount'), flash = cam.el.querySelector('.bflash');
+      function alive() { return cam && cam.token === tok; }
+      function countdown(n, done) {
+        if (!alive()) return;
+        if (n === 0) { count.textContent = ''; done(); return; }
+        count.textContent = String(n);
+        setTimeout(function () { countdown(n - 1, done); }, COUNT_STEP_MS);
+      }
+      function next() {
+        if (!alive()) return;
+        if (i >= SHOTS) { stopStream(); cam.phase = 'review'; paint(); return; }
+        pose.textContent = (i + 1) + ' / ' + SHOTS + '  ·  ' + POSES[i];
+        countdown(COUNT_FROM, function () {
+          snap().then(function (blob) {
+            if (!alive()) return;
+            cam.shots.push(blob); cam.urls.push(URL.createObjectURL(blob));
+            flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+            paint(); i++;
+            setTimeout(next, BETWEEN_SHOTS_MS);
+          }).catch(function () {
+            if (!alive()) return;
+            toast('Could not take that one. Try again.');
+            cam.phase = 'ready'; paint();
+          });
+        });
+      }
+      next();
+    }
+
+    function send() {
+      if (!cam || cam.sending || cam.shots.length < SHOTS) return;
+      var c = cam, db = client();
+      c.sending = true; c.phase = 'sending'; paint();
+      var ensureRound = c.roundId ? Promise.resolve(c.roundId)
+        : Promise.resolve(db.from('booth_rounds').insert({}).select('id').single()).then(function (r) {
+          if (r.error || !r.data) throw new Error('create');
+          c.roundId = r.data.id;
+          return c.roundId;
+        });
+      ensureRound.then(function (rid) {
+        var me = S.uid;
+        var up = c.shots.map(function (blob, i) {
+          return db.storage.from(BUCKET).upload(rid + '/' + me + '-' + (i + 1) + '.jpg', blob, { contentType: 'image/jpeg', upsert: true })
+            .then(function (r) { if (r.error) throw r.error; });
+        });
+        return Promise.all(up).then(function () {
+          var rows = c.shots.map(function (b, i) { return { round_id: rid, user_id: me, n: i + 1, path: rid + '/' + me + '-' + (i + 1) + '.jpg' }; });
+          return db.from('booth_shots').upsert(rows, { onConflict: 'round_id,user_id,n' });
+        }).then(function (r) {
+          if (r && r.error) throw r.error;
+          dropStrip(rid);
+          delete B.failed[rid];
+        });
+      }).then(function () {
+        closeCam();
+        ctx.burst(['📸', '💗', '✨', '🩷'], 24);
+        toast('Sent 📸');
+        load();
+      }).catch(function () {
+        toast('Could not send. Check your connection and try again.');
+        if (cam === c) { c.sending = false; c.phase = 'review'; paint(); }
+      });
+    }
+
+    /* ---------- actions ---------- */
+    function newRound() { openCam(''); }
+
+    function save(id) {
+      var b = B.blobs[id];
+      if (!b) return;
+      var name = 'vincent-janice-' + id.slice(0, 8) + '.jpg';
+      var f = null;
+      try { f = new File([b], name, { type: 'image/jpeg' }); } catch (e) { f = null; }
+      if (f && navigator.canShare && navigator.canShare({ files: [f] })) {
+        navigator.share({ files: [f] }).catch(function () { /* cancelled */ });
+        return;
+      }
+      var a = document.createElement('a');
+      a.href = B.urls[id]; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+    }
+
+    function remove(id) {
+      if (B.armed !== id) {
+        B.armed = id; rerender();
+        setTimeout(function () { if (B.armed === id) { B.armed = ''; rerender(); } }, DELETE_ARM_MS);
+        return;
+      }
+      B.armed = '';
+      Promise.resolve(client().from('booth_rounds').update({ deleted_at: new Date().toISOString() }).eq('id', id)).then(function (r) {
+        if (r.error) throw r.error;
+        dropStrip(id);
+        return load();
+      }).catch(function () { toast('Could not delete that. Try again.'); });
+    }
+
+    function act(name, el) {
+      var id = el && el.dataset ? el.dataset.id : '';
+      if (name === 'booth-new') newRound();
+      else if (name === 'booth-take') openCam(id);
+      else if (name === 'booth-save') save(id);
+      else if (name === 'booth-del') remove(id);
+      else if (name === 'booth-retry') { delete B.failed[id]; compose(id); rerender(); }
+    }
+
+    document.addEventListener('visibilitychange', function () { if (document.hidden && cam) closeCam(); });
+
+    return { view: view, card: card, load: load, act: act, reset: reset };
+  }
+
+  window.VJ_BOOTH = { create: create };
+})();

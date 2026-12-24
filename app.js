@@ -277,10 +277,11 @@ function startSession(){
   S.sessionOn=true;S.dbState='loading';S.booted=false;
   var slow=setTimeout(function(){if(S.dbState==='loading'){S.dbState='slow';render()}},10000);
   Promise.all(TABLES.map(load)).then(function(){clearTimeout(slow)});
-  loadLetters();loadLastPing();
+  loadLetters();loadLastPing();if(BOOTH)BOOTH.load();
   TABLES.forEach(function(t){
     sb.channel('rt-'+t).on('postgres_changes',{event:'*',schema:'public',table:t},function(){load(t)}).subscribe();
   });
+  if(BOOTH)['booth_rounds','booth_shots'].forEach(function(t){sb.channel('rt-'+t).on('postgres_changes',{event:'*',schema:'public',table:t},function(){BOOTH.load()}).subscribe()});
   sb.channel('rt-pings').on('postgres_changes',{event:'INSERT',schema:'public',table:'pings'},function(){checkPings()}).subscribe();
   sessionTimers.push(setInterval(function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters();loadLastPing()}},30000));
   sessionTimers.push(setInterval(checkPings,10000));
@@ -291,7 +292,7 @@ function stopSession(){
   try{if(sb)sb.removeAllChannels()}catch(e){}
   S.uid=null;S.me=null;S.booted=false;S.dbState='loading';
   S.countdowns=[];S.plans=[];S.notes=[];S.letters=[];S.lettersLoaded=false;S.checkins=[];S.cq=[];S.game=null;S.notesLoaded=false;S.ciLoaded=false;
-  S.pushOn=false;S.pushWho='';S.pingSeen=0;S.lastPing=null;S.introDone=false;S.tab='home';S.editList=false;
+  if(BOOTH)BOOTH.reset();S.pushOn=false;S.pushWho='';S.pingSeen=0;S.lastPing=null;S.introDone=false;S.tab='home';S.editList=false;
   var upd=document.getElementById('upd');if(upd)upd.remove();
 }
 /* Who is this account? Ask the profiles table (only the two allowed people have a row). */
@@ -334,7 +335,7 @@ function connect(){
   sb.auth.onAuthStateChange(function(ev){
     if(ev==='SIGNED_OUT')setTimeout(function(){if(S.me||S.sessionOn){stopSession();render()}},0);
   });
-  document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters();checkPings();loadLastPing();markRead()}});
+  document.addEventListener('visibilitychange',function(){if(!document.hidden&&S.sessionOn){TABLES.forEach(load);loadLetters();checkPings();loadLastPing();if(BOOTH)BOOTH.load();markRead()}});
   window.addEventListener('focus',function(){if(S.sessionOn)markRead()});
   if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',function(e){if(e.data&&e.data.type==='vj-read'&&S.sessionOn)markRead(true)});
   Promise.resolve(sb.auth.getSession()).then(function(r){
@@ -550,7 +551,7 @@ function syncBanner(){
   return '';
 }
 function homeView(){
-  return syncBanner()+fakeNote()+milestoneCard()+monthsaryBanner()+heroCard()+heartCard()+dayCard()+togetherCard()+bdayCards()+clocksCard()+gameNudge()+checkinCard()+notesCard()+miniCountdowns();
+  return syncBanner()+fakeNote()+milestoneCard()+monthsaryBanner()+heroCard()+heartCard()+dayCard()+togetherCard()+(BOOTH?BOOTH.card():'')+bdayCards()+clocksCard()+gameNudge()+checkinCard()+notesCard()+miniCountdowns();
 }
 function cdRow(c,controls){
   return '<div class="row"><span class="em">'+esc(c.emoji)+'</span><div class="mid"><b>'+esc(c.title)+'</b><small>added by '+esc(c.addedBy)+' · '+new Date(c.ts).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:c.tz==='JKT'?'Asia/Jakarta':'Asia/Singapore',hour:c.time?'2-digit':undefined,minute:c.time?'2-digit':undefined})+(c.time?' '+esc(c.tz):'')+'</small></div>'+
@@ -751,7 +752,7 @@ function letterSheet(ex){
   $('#f-label',w).addEventListener('input',function(e){$('#lcnt',w).textContent=e.target.value.length+' / 60'});
 }
 function appView(){
-  var body={home:homeView,countdowns:countdownsView,list:listView,letters:lettersView,games:gamesView,settings:settingsView}[S.tab]();
+  var body={home:homeView,countdowns:countdownsView,list:listView,letters:lettersView,booth:function(){return BOOTH?BOOTH.view():''},games:gamesView,settings:settingsView}[S.tab]();
   var tabs=[['home','🏠','Home'],['countdowns','⏳','Countdowns'],['list','📝','Our list'],['letters','💌','Open When'],['games','🎲','Games'],['settings','⚙️','Settings']];
   return (S.tab==='home'?'<header class="top"><h1>Vincent <span class="amp">&amp;</span> Janice</h1><div class="top-end">'+CAT+'<button class="btn ghost small" data-act="logout">Log out</button></div></header>':'')+body+
     '<nav class="tabs" aria-label="Sections"><div>'+tabs.map(function(t){
@@ -1040,7 +1041,7 @@ function savePlanOrder(a,b){
 function getById(list,id){return list.filter(function(x){return x.id===id})[0]}
 var confirmTimers={};
 var actions={
-  tab:function(el){S.tab=el.dataset.v;S.editList=false;render();window.scrollTo(0,0);if(S.tab==='letters')loadLetters()},
+  tab:function(el){S.tab=el.dataset.v;S.editList=false;render();window.scrollTo(0,0);if(S.tab==='letters')loadLetters();if(S.tab==='booth'&&BOOTH)BOOTH.load()},
   hearts:function(el){var r=el.getBoundingClientRect();burst(['💖','🩷','❤️','💗'],10,r.left+60,r.top+30)},
   key:function(el){
     var k=el.dataset.v;
@@ -1245,6 +1246,7 @@ document.addEventListener('click',function(e){
   var fn=actions[el.dataset.act];
   if(fn)fn(el);
   else if(CG&&el.dataset.act.indexOf('cg-')===0)CG.act(el.dataset.act,el);
+  else if(BOOTH&&el.dataset.act.indexOf('booth-')===0)BOOTH.act(el.dataset.act,el);
 });
 document.addEventListener('input',function(e){
   var t=e.target;
@@ -1258,6 +1260,7 @@ window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();ins
 window.addEventListener('appinstalled',function(){installEvt=null;render()});
 if('serviceWorker' in navigator)window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js').catch(function(){})});
 var CG=window.VJ_GAMES?window.VJ_GAMES.create({S:S,esc:esc,store:store,toast:toast,burst:burst,uid:uid,render:function(){render()},invite:function(text){return sb?guard(sb.from('pings').insert({id:uid(),from_name:S.me,user_id:S.uid,kind:'invite',text:text,created_at:Date.now()}),'Could not send the invite.'):Promise.resolve(null)},custom:function(){return S.cq},addQ:function(row){return sb?guard(sb.from('custom_questions').insert(row),'Could not save the question.','custom_questions'):Promise.resolve(null)},delQ:function(id){if(sb)guard(sb.from('custom_questions').delete().eq('id',id),null,'custom_questions')}}):null;
+var BOOTH=window.VJ_BOOTH?window.VJ_BOOTH.create({S:S,esc:esc,toast:toast,burst:burst,render:function(){render()},sb:function(){return sb},other:other,names:CFG.names}):null;
 render();
 setInterval(tick,1000);
 connect();
