@@ -199,9 +199,10 @@
       var note = '', main = '';
       if (s.mine && s.theirs) {
         if (B.urls[r.id]) main = btn('booth-save', '', 'Save 📥');
+        main += btn('booth-edit', 'ghost ', 'Retake mine');
       } else if (s.mine) {
         note = 'Your photos are in 💗 Waiting for ' + other + '’s whenever they’re ready.';
-        main = btn('booth-take', 'ghost ', 'Retake mine');
+        main = btn('booth-edit', 'ghost ', 'Retake mine');
       } else if (s.theirs) {
         note = other + ' took theirs 📸 Match the poses when you take yours.';
         main = btn('booth-take', '', 'Take mine');
@@ -243,6 +244,18 @@
     }
 
     var opening = false;
+    function getStream() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return Promise.reject(new Error('unsupported'));
+      return navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    }
+
+    function cameraBlocked() { toast('Camera is blocked. Allow camera access in your phone settings, then try again.'); }
+
+    function newCam(roundId) {
+      // changed[i]: photo i is new on this phone and still has to be sent. picked[i]: chosen to be retaken.
+      return { stream: null, roundId: roundId || '', shots: [], urls: [], changed: {}, picked: {}, token: 0, phase: 'ready', el: null, sending: false };
+    }
+
     function openCam(roundId) {
       if (cam || opening) return;
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -250,16 +263,42 @@
         return;
       }
       opening = true;
-      navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false })
-        .then(function (stream) {
-          opening = false;
-          if (cam) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
-          cam = { stream: stream, roundId: roundId || '', shots: [], urls: [], token: 0, phase: 'ready', el: null, sending: false };
-          buildCam();
-        }).catch(function () {
-          opening = false;
-          toast('Camera is blocked. Allow camera access in your phone settings, then try again.');
+      getStream().then(function (stream) {
+        opening = false;
+        if (cam) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+        cam = newCam(roundId);
+        cam.stream = stream;
+        buildCam();
+      }).catch(function () {
+        opening = false;
+        cameraBlocked();
+      });
+    }
+
+    // photos already sent: show them, so you can pick which ones to redo (the camera starts only then)
+    function openEdit(roundId) {
+      if (cam || opening) return;
+      var list = shotsOf(roundId, true);
+      if (list.length < SHOTS) { openCam(roundId); return; }
+      opening = true;
+      var gen = B.gen;
+      Promise.all(list.map(function (shot) {
+        return client().storage.from(BUCKET).download(shot.path).then(function (res) {
+          if (res.error || !res.data) throw new Error('download');
+          return res.data;
         });
+      })).then(function (blobs) {
+        opening = false;
+        if (cam || gen !== B.gen) return;
+        cam = newCam(roundId);
+        cam.shots = blobs;
+        cam.urls = blobs.map(function (b) { return URL.createObjectURL(b); });
+        cam.phase = 'review';
+        buildCam();
+      }).catch(function () {
+        opening = false;
+        toast('Could not load your photos. Check your connection and try again.');
+      });
     }
 
     function buildCam() {
@@ -272,18 +311,54 @@
       document.body.style.overflow = 'hidden';
       cam.el = el;
       var v = el.querySelector('video');
-      v.srcObject = cam.stream;
-      var p = v.play(); if (p && p.catch) p.catch(function () { /* autoplay is allowed for muted video */ });
+      if (cam.stream) playStream();
       el.addEventListener('click', function (e) {
         var b = e.target.closest('[data-b]');
         if (!b || !cam) return;
         var a = b.dataset.b;
         if (a === 'close') closeCam();
-        else if (a === 'start') run();
+        else if (a === 'stop') stop();
+        else if (a === 'start') run([0, 1, 2, 3]);
         else if (a === 'send') send();
-        else if (a === 'retake') { var rid = cam.roundId; closeCam(); openCam(rid); }
+        else if (a === 'pick') { var n = Number(b.dataset.i); cam.picked[n] = !cam.picked[n]; paint(); }
+        else if (a === 'retake') retake();
       });
       paint();
+    }
+
+    function playStream() {
+      var v = cam.el.querySelector('video');
+      v.srcObject = cam.stream;
+      var p = v.play(); if (p && p.catch) p.catch(function () { /* autoplay is allowed for muted video */ });
+    }
+
+    function pickedList() { return [0, 1, 2, 3].filter(function (i) { return cam.picked[i]; }); }
+
+    // redo the picked photos, or all four when none is picked
+    function retake() {
+      if (cam.phase !== 'review' || cam.starting) return;
+      var c = cam, list = pickedList();
+      if (!list.length) list = [0, 1, 2, 3];
+      c.starting = true;
+      getStream().then(function (stream) {
+        c.starting = false;
+        if (cam !== c || c.phase !== 'review') { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+        c.stream = stream;
+        playStream();
+        run(list);
+      }).catch(function () {
+        c.starting = false;
+        cameraBlocked();
+      });
+    }
+
+    // stopping part-way keeps the photos you already have; with no full set yet it closes
+    function stop() {
+      if (cam.shots.filter(Boolean).length < SHOTS) { closeCam(); return; }
+      cam.token++;
+      stopStream();
+      cam.el.querySelector('.bcount').textContent = '';
+      cam.phase = 'review'; paint();
     }
 
     function paint() {
@@ -291,16 +366,23 @@
       var el = cam.el, ph = cam.phase;
       var btns = el.querySelector('.bbtns'), pose = el.querySelector('.bpose'), th = el.querySelector('.bthumbs'), stage = el.querySelector('.bstage');
       stage.hidden = ph === 'review' || ph === 'sending';
-      th.innerHTML = cam.urls.map(function (u) { return '<img alt="" src="' + u + '">'; }).join('');
+      th.innerHTML = cam.urls.map(function (u, i) {
+        var img = '<img alt="' + esc(POSES[i]) + '" src="' + u + '">';
+        if (ph !== 'review') return img;
+        return '<button class="bpick" data-b="pick" data-i="' + i + '" aria-pressed="' + !!cam.picked[i] + '">' + img + '</button>';
+      }).join('');
       th.className = 'bthumbs' + (ph === 'review' || ph === 'sending' ? ' big' : '');
       if (ph === 'ready') {
         pose.textContent = 'Four photos. A countdown before each one.';
         btns.innerHTML = '<button class="btn" data-b="start">Start 📸</button><button class="btn ghost" data-b="close">Close</button>';
       } else if (ph === 'shooting') {
-        btns.innerHTML = '<button class="btn ghost" data-b="close">Stop</button>';
+        btns.innerHTML = '<button class="btn ghost" data-b="stop">Stop</button>';
       } else if (ph === 'review') {
-        pose.textContent = 'Happy with these?';
-        btns.innerHTML = '<button class="btn" data-b="send">Send 📸</button><button class="btn ghost" data-b="retake">Retake</button><button class="btn ghost" data-b="close">Discard</button>';
+        var n = pickedList().length, unsent = Object.keys(cam.changed).length > 0;
+        pose.textContent = 'Tap any photo you want to redo';
+        btns.innerHTML = (unsent ? '<button class="btn" data-b="send">Send 📸</button>' : '') +
+          '<button class="btn ghost" data-b="retake">' + (n ? 'Retake ' + n + ' picked' : 'Retake all') + '</button>' +
+          '<button class="btn ghost" data-b="close">' + (unsent ? 'Discard' : 'Close') + '</button>';
       } else if (ph === 'sending') {
         pose.textContent = 'Sending…';
         btns.innerHTML = '';
@@ -324,10 +406,10 @@
       });
     }
 
-    function run() {
+    function run(list) {
       if (!cam || cam.phase === 'shooting') return;
-      var tok = ++cam.token, i = 0;
-      cam.shots = []; cam.urls.forEach(function (u) { URL.revokeObjectURL(u); }); cam.urls = [];
+      var tok = ++cam.token, k = 0;
+      cam.picked = {};
       cam.phase = 'shooting'; paint();
       var pose = cam.el.querySelector('.bpose'), count = cam.el.querySelector('.bcount'), flash = cam.el.querySelector('.bflash');
       function alive() { return cam && cam.token === tok; }
@@ -339,19 +421,22 @@
       }
       function next() {
         if (!alive()) return;
-        if (i >= SHOTS) { stopStream(); cam.phase = 'review'; paint(); return; }
+        if (k >= list.length) { stopStream(); cam.phase = 'review'; paint(); return; }
+        var i = list[k];
         pose.textContent = (i + 1) + ' / ' + SHOTS + '  ·  ' + POSES[i];
         countdown(COUNT_FROM, function () {
           snap().then(function (blob) {
             if (!alive()) return;
-            cam.shots.push(blob); cam.urls.push(URL.createObjectURL(blob));
+            if (cam.urls[i]) URL.revokeObjectURL(cam.urls[i]);
+            cam.shots[i] = blob; cam.urls[i] = URL.createObjectURL(blob); cam.changed[i] = true;
             flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
-            paint(); i++;
+            paint(); k++;
             setTimeout(next, BETWEEN_SHOTS_MS);
           }).catch(function () {
             if (!alive()) return;
             toast('Could not take that one. Try again.');
-            cam.phase = 'ready'; paint();
+            if (cam.shots.filter(Boolean).length < SHOTS) { cam.phase = 'ready'; paint(); }
+            else stop();
           });
         });
       }
@@ -359,7 +444,9 @@
     }
 
     function send() {
-      if (!cam || cam.sending || cam.shots.length < SHOTS) return;
+      if (!cam || cam.sending || cam.shots.filter(Boolean).length < SHOTS) return;
+      var which = Object.keys(cam.changed).map(Number);
+      if (!which.length) return;
       var c = cam, db = client();
       c.sending = true; c.phase = 'sending'; paint();
       var ensureRound = c.roundId ? Promise.resolve(c.roundId)
@@ -370,12 +457,12 @@
         });
       ensureRound.then(function (rid) {
         var me = S.uid;
-        var up = c.shots.map(function (blob, i) {
-          return db.storage.from(BUCKET).upload(rid + '/' + me + '-' + (i + 1) + '.jpg', blob, { contentType: 'image/jpeg', upsert: true, cacheControl: '0' })
+        var up = which.map(function (i) {
+          return db.storage.from(BUCKET).upload(rid + '/' + me + '-' + (i + 1) + '.jpg', c.shots[i], { contentType: 'image/jpeg', upsert: true, cacheControl: '0' })
             .then(function (r) { if (r.error) throw r.error; });
         });
         return Promise.all(up).then(function () {
-          var rows = c.shots.map(function (b, i) { return { round_id: rid, user_id: me, n: i + 1, path: rid + '/' + me + '-' + (i + 1) + '.jpg' }; });
+          var rows = which.map(function (i) { return { round_id: rid, user_id: me, n: i + 1, path: rid + '/' + me + '-' + (i + 1) + '.jpg' }; });
           return db.from('booth_shots').upsert(rows, { onConflict: 'round_id,user_id,n' });
         }).then(function (r) {
           if (r && r.error) throw r.error;
@@ -429,6 +516,7 @@
       var id = el && el.dataset ? el.dataset.id : '';
       if (name === 'booth-new') newRound();
       else if (name === 'booth-take') openCam(id);
+      else if (name === 'booth-edit') openEdit(id);
       else if (name === 'booth-save') save(id);
       else if (name === 'booth-del') remove(id);
       else if (name === 'booth-retry') { delete B.failed[id]; compose(id); rerender(); }
