@@ -593,7 +593,7 @@ function savePushSub(sub){
   });
 }
 /* third value 1 = on by default (you switch it off); otherwise off by default (you switch it on) */
-var PREF_OPTS=[['notes','New notes',1],['pings','Pings and game invites',1],['turn','Connect Four turns',1],['list','List and countdown changes'],['questions','New game questions'],['reminders','Countdown reminders']];
+var PREF_OPTS=[['notes','New notes',1],['pings','Pings and game invites',1],['turn','Connect Four turns',1],['booth','Photobooth photos'],['list','List and countdown changes'],['questions','New game questions'],['reminders','Countdown reminders']];
 PREF_OPTS.splice(3,0,['letters','Open When letters',1]);
 function prefOn(o){var v=S.prefs[o[0]];return o[2]?v!==false:!!v}
 /* ---------- one-time onboarding (each guide shows once, then never again) ---------- */

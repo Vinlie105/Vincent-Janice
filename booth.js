@@ -1,6 +1,7 @@
 // booth.js: the photobooth.
 // Each person takes 4 photos on their own phone (3-2-1 countdown, a pose prompt for each). Nothing leaves the
 // phone until that person taps "Send". When both halves are in, the phone joins them into one strip.
+// Once one person has sent, both can see a preview of the strip, so the other can match the poses.
 // Photos live in the private Supabase bucket `booth`; rows in booth_rounds / booth_shots say what belongs to what.
 (function () {
   'use strict';
@@ -9,7 +10,7 @@
   var SHOTS = 4;
   var POSES = ['Big smile 😊', 'Silly face 🤪', 'Blow a kiss 😘', 'Heart hands 🫶'];
   var PHOTO = { w: 600, h: 800, quality: 0.85 };          // what each phone uploads (3:4 portrait)
-  var STRIP = { w: 420, h: 560, pad: 32, gap: 16, foot: 96 }; // how big each photo is on the finished strip
+  var STRIP = { w: 420, h: 560, pad: 32, gap: 24, foot: 96 }; // how big each photo is on the strip; gap is between rows
   var COUNT_FROM = 3;
   var COUNT_STEP_MS = 900;
   var BETWEEN_SHOTS_MS = 700;
@@ -105,9 +106,20 @@
       });
     }
 
+    // the half that has not been sent yet: an empty box naming the pose to do
+    function drawEmpty(g, x, y, who, pose) {
+      g.fillStyle = '#FFF0F6'; g.fillRect(x, y, STRIP.w, STRIP.h);
+      g.textAlign = 'center'; g.fillStyle = '#C2185B';
+      g.font = '700 36px sans-serif';
+      g.fillText(pose, x + STRIP.w / 2, y + STRIP.h / 2);
+      g.font = '600 26px sans-serif';
+      g.fillText(who + '’s turn', x + STRIP.w / 2, y + STRIP.h / 2 + 46);
+    }
+
+    // left is Vincent's four, right is Janice's; either may be empty while we wait for that person
     function drawStrip(id, left, right) {
       var r = byId(id);
-      var W = STRIP.pad * 2 + STRIP.w * 2 + STRIP.gap;
+      var W = STRIP.pad * 2 + STRIP.w * 2;
       var H = STRIP.pad * 2 + STRIP.h * SHOTS + STRIP.gap * (SHOTS - 1) + STRIP.foot;
       var c = document.createElement('canvas');
       c.width = W; c.height = H;
@@ -115,9 +127,12 @@
       g.fillStyle = '#FFE3EE'; g.fillRect(0, 0, W, H);
       for (var i = 0; i < SHOTS; i++) {
         var y = STRIP.pad + i * (STRIP.h + STRIP.gap);
-        [[STRIP.pad, left[i]], [STRIP.pad + STRIP.w + STRIP.gap, right[i]]].forEach(function (p) {
-          g.fillStyle = '#FFFFFF'; g.fillRect(p[0] - 6, y - 6, STRIP.w + 12, STRIP.h + 12);
-          g.drawImage(p[1], p[0], y, STRIP.w, STRIP.h);
+        // one white frame around the pair, with no gap between the two photos
+        g.fillStyle = '#FFFFFF'; g.fillRect(STRIP.pad - 8, y - 8, STRIP.w * 2 + 16, STRIP.h + 16);
+        [left, right].forEach(function (list, side) {
+          var x = STRIP.pad + side * STRIP.w;
+          if (list[i]) g.drawImage(list[i], x, y, STRIP.w, STRIP.h);
+          else drawEmpty(g, x, y, ctx.names[side], POSES[i]);
         });
       }
       var date = new Date(r ? r.created_at : Date.now()).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
@@ -134,17 +149,20 @@
     function compose(id) {
       if (B.urls[id] || B.busy[id] || B.failed[id]) return;
       var mine = shotsOf(id, true), theirs = shotsOf(id, false);
-      if (mine.length < SHOTS || theirs.length < SHOTS) return;
+      if (mine.length < SHOTS) mine = [];
+      if (theirs.length < SHOTS) theirs = [];
+      if (!mine.length && !theirs.length) return;
       B.busy[id] = 1;
-      var gen = B.gen;
+      var gen = B.gen, sig = B.rsig[id];
       var left = mineLeft() ? mine : theirs, right = mineLeft() ? theirs : mine;
-      Promise.all(left.concat(right).map(fetchImage)).then(function (imgs) {
-        return drawStrip(id, imgs.slice(0, SHOTS), imgs.slice(SHOTS));
+      Promise.all([Promise.all(left.map(fetchImage)), Promise.all(right.map(fetchImage))]).then(function (imgs) {
+        return drawStrip(id, imgs[0], imgs[1]);
       }).then(function (blob) {
-        if (gen !== B.gen || !byId(id)) return; // logged out or deleted while building
+        // logged out, deleted, or new photos arrived while building: the next render builds it again
+        if (gen !== B.gen || !byId(id) || B.rsig[id] !== sig) return;
         B.blobs[id] = blob; B.urls[id] = URL.createObjectURL(blob);
       }).catch(function () {
-        if (gen === B.gen) B.failed[id] = 1;
+        if (gen === B.gen && B.rsig[id] === sig) B.failed[id] = 1;
       }).then(function () { delete B.busy[id]; rerender(); });
     }
 
@@ -161,28 +179,38 @@
       var s = summary(r), other = esc(ctx.other());
       var when = new Date(r.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Jakarta' });
       var del = '<button class="btn ghost small" data-act="booth-del" data-id="' + esc(r.id) + '">' + (B.armed === r.id ? 'Tap again to delete' : 'Delete') + '</button>';
-      var body;
-      if (s.mine && s.theirs) {
+      function btn(act, cls, label) { return '<button class="btn ' + cls + 'small" data-act="' + act + '" data-id="' + esc(r.id) + '">' + label + '</button>'; }
+
+      // the picture: the finished strip, or a preview while one person is still to send
+      var pic = '';
+      if (s.mine || s.theirs) {
         if (B.urls[r.id]) {
-          body = '<img class="bstrip" alt="Photo strip of ' + esc(ctx.names[0]) + ' and ' + esc(ctx.names[1]) + ', ' + esc(when) + '" src="' + B.urls[r.id] + '">' +
-            '<div class="btns"><button class="btn small" data-act="booth-save" data-id="' + esc(r.id) + '">Save 📥</button>' + del + '</div>';
+          pic = '<img class="bstrip" alt="' + (s.mine && s.theirs ? 'Photo strip' : 'Photo strip preview') + ' of ' + esc(ctx.names[0]) + ' and ' + esc(ctx.names[1]) + ', ' + esc(when) + '" src="' + B.urls[r.id] + '">';
         } else if (B.failed[r.id]) {
-          body = '<p class="muted">Could not build this one. <button class="btn ghost small" data-act="booth-retry" data-id="' + esc(r.id) + '">Try again</button></p>';
+          pic = '<p class="muted">Could not build this one. ' + btn('booth-retry', 'ghost ', 'Try again') + '</p>';
+        } else if (index < AUTO_COMPOSE || B.busy[r.id]) {
+          pic = '<p class="muted bdev">Developing your strip… 📷</p>';
+          setTimeout(function () { compose(r.id); }, 0);
         } else {
-          body = '<p class="muted bdev">Developing your strip… 📷</p>';
-          if (index < AUTO_COMPOSE || B.busy[r.id]) setTimeout(function () { compose(r.id); }, 0);
-          else body = '<p class="muted"><button class="btn ghost small" data-act="booth-retry" data-id="' + esc(r.id) + '">Show this strip</button></p>';
+          pic = '<p class="muted">' + btn('booth-retry', 'ghost ', 'Show this strip') + '</p>';
         }
-      } else if (s.mine) {
-        body = '<p class="muted" style="font-weight:700">Your photos are in 💗 Waiting for ' + other + '’s whenever they’re ready.</p>' +
-          '<div class="btns"><button class="btn ghost small" data-act="booth-take" data-id="' + esc(r.id) + '">Retake mine</button>' + del + '</div>';
-      } else if (s.theirs) {
-        body = '<p class="muted" style="font-weight:700">' + other + ' took theirs 📸</p>' +
-          '<div class="btns"><button class="btn small" data-act="booth-take" data-id="' + esc(r.id) + '">Take mine</button>' + del + '</div>';
-      } else {
-        body = '<p class="muted">A new strip. Nobody has taken photos for it yet.</p>' +
-          '<div class="btns"><button class="btn small" data-act="booth-take" data-id="' + esc(r.id) + '">Take mine</button>' + del + '</div>';
       }
+
+      var note = '', main = '';
+      if (s.mine && s.theirs) {
+        if (B.urls[r.id]) main = btn('booth-save', '', 'Save 📥');
+      } else if (s.mine) {
+        note = 'Your photos are in 💗 Waiting for ' + other + '’s whenever they’re ready.';
+        main = btn('booth-take', 'ghost ', 'Retake mine');
+      } else if (s.theirs) {
+        note = other + ' took theirs 📸 Match the poses when you take yours.';
+        main = btn('booth-take', '', 'Take mine');
+      } else {
+        note = 'A new strip. Nobody has taken photos for it yet.';
+        main = btn('booth-take', '', 'Take mine');
+      }
+      var body = (note ? '<p class="muted" style="font-weight:700">' + note + '</p>' : '') + pic +
+        '<div class="btns">' + main + del + '</div>';
       return '<div class="card bround"><p class="label">' + esc(when) + '</p>' + body + '</div>';
     }
 
@@ -343,7 +371,7 @@
       ensureRound.then(function (rid) {
         var me = S.uid;
         var up = c.shots.map(function (blob, i) {
-          return db.storage.from(BUCKET).upload(rid + '/' + me + '-' + (i + 1) + '.jpg', blob, { contentType: 'image/jpeg', upsert: true })
+          return db.storage.from(BUCKET).upload(rid + '/' + me + '-' + (i + 1) + '.jpg', blob, { contentType: 'image/jpeg', upsert: true, cacheControl: '0' })
             .then(function (r) { if (r.error) throw r.error; });
         });
         return Promise.all(up).then(function () {
