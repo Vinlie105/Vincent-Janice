@@ -16,6 +16,8 @@
   var BETWEEN_SHOTS_MS = 700;
   var AUTO_COMPOSE = 6;        // build this many newest strips on their own; older ones when opened
   var DELETE_ARM_MS = 4000;
+  // which photo sits in which slot (row by row, left then right): 0-3 are the first name's, 4-7 the second's
+  var DEFAULT_LAYOUT = '04152637';
 
   function create(ctx) {
     var S = ctx.S;
@@ -35,8 +37,15 @@
       var c = client();
       if (!c || !S.sessionOn) return Promise.resolve();
       var my = ++loadSeq;
-      return Promise.resolve(c.from('booth_rounds').select('id,created_by,created_at').is('deleted_at', null)
-        .order('created_at', { ascending: false }).limit(40)).then(function (r) {
+      function rounds(cols) {
+        return Promise.resolve(c.from('booth_rounds').select(cols).is('deleted_at', null)
+          .order('created_at', { ascending: false }).limit(40));
+      }
+      // until the database has the layout column, carry on without "Move photos"
+      return rounds('id,created_by,created_at,layout').then(function (r) {
+        B.canMove = !r.error;
+        return r.error ? rounds('id,created_by,created_at') : r;
+      }).then(function (r) {
         if (r.error) throw r.error;
         var rounds = r.data || [];
         if (!rounds.length) return { rounds: rounds, shots: [] };
@@ -53,6 +62,8 @@
         Object.keys(B.rsig).forEach(function (id) {
           if (B.rsig[id] !== rsig[id]) { dropStrip(id); delete B.failed[id]; }
         });
+        // a rearranged strip has to be rebuilt too
+        d.rounds.forEach(function (x) { if (x.layout) rsig[x.id] = (rsig[x.id] || '') + x.layout; });
         var sig = JSON.stringify([d.rounds.map(function (x) { return x.id; }), rsig]);
         var first = B.state !== 'ready';
         B.rounds = d.rounds; B.shots = d.shots; B.rsig = rsig; B.state = 'ready';
@@ -70,6 +81,7 @@
     function reset() {
       loadSeq++; B.gen++;
       closeCam();
+      closeArrange();
       Object.keys(B.urls).forEach(function (k) { try { URL.revokeObjectURL(B.urls[k]); } catch (e) { /* ignore */ } });
       B.rounds = []; B.shots = []; B.state = 'idle'; B.urls = {}; B.blobs = {}; B.busy = {}; B.failed = {}; B.sig = ''; B.rsig = {}; B.armed = '';
     }
@@ -116,8 +128,13 @@
       g.fillText(who + '’s turn', x + STRIP.w / 2, y + STRIP.h / 2 + 46);
     }
 
-    // left is Vincent's four, right is Janice's; either may be empty while we wait for that person
-    function drawStrip(id, left, right) {
+    function layoutOf(id) {
+      var r = byId(id);
+      return ((r && r.layout) || DEFAULT_LAYOUT).split('').map(Number);
+    }
+
+    // photos has 8 entries (see DEFAULT_LAYOUT); a person's four are missing while we wait for them
+    function drawStrip(id, photos) {
       var r = byId(id);
       var W = STRIP.pad * 2 + STRIP.w * 2;
       var H = STRIP.pad * 2 + STRIP.h * SHOTS + STRIP.gap * (SHOTS - 1) + STRIP.foot;
@@ -125,15 +142,16 @@
       c.width = W; c.height = H;
       var g = c.getContext('2d');
       g.fillStyle = '#FFE3EE'; g.fillRect(0, 0, W, H);
+      var order = layoutOf(id);
       for (var i = 0; i < SHOTS; i++) {
         var y = STRIP.pad + i * (STRIP.h + STRIP.gap);
         // one white frame around the pair, with no gap between the two photos
         g.fillStyle = '#FFFFFF'; g.fillRect(STRIP.pad - 8, y - 8, STRIP.w * 2 + 16, STRIP.h + 16);
-        [left, right].forEach(function (list, side) {
-          var x = STRIP.pad + side * STRIP.w;
-          if (list[i]) g.drawImage(list[i], x, y, STRIP.w, STRIP.h);
-          else drawEmpty(g, x, y, ctx.names[side], POSES[i]);
-        });
+        for (var side = 0; side < 2; side++) {
+          var p = order[i * 2 + side], x = STRIP.pad + side * STRIP.w;
+          if (photos[p]) g.drawImage(photos[p], x, y, STRIP.w, STRIP.h);
+          else drawEmpty(g, x, y, ctx.names[p < SHOTS ? 0 : 1], POSES[p % SHOTS]);
+        }
       }
       var date = new Date(r ? r.created_at : Date.now()).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' });
       g.textAlign = 'center'; g.fillStyle = '#C2185B';
@@ -156,7 +174,8 @@
       var gen = B.gen, sig = B.rsig[id];
       var left = mineLeft() ? mine : theirs, right = mineLeft() ? theirs : mine;
       Promise.all([Promise.all(left.map(fetchImage)), Promise.all(right.map(fetchImage))]).then(function (imgs) {
-        return drawStrip(id, imgs[0], imgs[1]);
+        var pad = function (list) { return list.length ? list : [null, null, null, null]; };
+        return drawStrip(id, pad(imgs[0]).concat(pad(imgs[1])));
       }).then(function (blob) {
         // logged out, deleted, or new photos arrived while building: the next render builds it again
         if (gen !== B.gen || !byId(id) || B.rsig[id] !== sig) return;
@@ -211,7 +230,7 @@
         main = btn('booth-take', '', 'Take mine');
       }
       var body = (note ? '<p class="muted" style="font-weight:700">' + note + '</p>' : '') + pic +
-        '<div class="btns">' + main + del + '</div>';
+        '<div class="btns">' + main + (B.canMove && (s.mine || s.theirs) ? btn('booth-move', 'ghost ', 'Move photos') : '') + del + '</div>';
       return '<div class="card bround"><p class="label">' + esc(when) + '</p>' + body + '</div>';
     }
 
@@ -480,6 +499,91 @@
       });
     }
 
+    /* ---------- moving photos around ---------- */
+    var arr = null, arrOpening = false;
+
+    function closeArrange() {
+      if (!arr) return;
+      arr.el.remove();
+      arr.urls.forEach(function (u) { if (u) URL.revokeObjectURL(u); });
+      document.body.style.overflow = '';
+      arr = null;
+    }
+
+    function openArrange(id) {
+      if (cam || arr || arrOpening) return;
+      arrOpening = true;
+      var gen = B.gen, mine = shotsOf(id, true), theirs = shotsOf(id, false);
+      var sides = mineLeft() ? [mine, theirs] : [theirs, mine];
+      var jobs = [0, 1, 2, 3, 4, 5, 6, 7].map(function (p) {
+        var list = sides[p < SHOTS ? 0 : 1];
+        if (list.length < SHOTS) return Promise.resolve(null);
+        return client().storage.from(BUCKET).download(list[p % SHOTS].path).then(function (res) {
+          if (res.error || !res.data) throw new Error('download');
+          return res.data;
+        });
+      });
+      Promise.all(jobs).then(function (blobs) {
+        arrOpening = false;
+        if (cam || arr || gen !== B.gen || !byId(id)) return;
+        var el = document.createElement('div');
+        el.className = 'bcam'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'Move photos');
+        arr = { id: id, el: el, order: layoutOf(id), picked: -1, saving: false,
+          urls: blobs.map(function (b) { return b ? URL.createObjectURL(b) : ''; }) };
+        el.addEventListener('click', onArrange);
+        document.body.appendChild(el);
+        document.body.style.overflow = 'hidden';
+        paintArrange();
+      }).catch(function () {
+        arrOpening = false;
+        toast('Could not load the photos. Check your connection and try again.');
+      });
+    }
+
+    function paintArrange() {
+      var cells = arr.order.map(function (p, slot) {
+        var who = ctx.names[p < SHOTS ? 0 : 1], label = esc(who + ', ' + POSES[p % SHOTS]);
+        return '<button class="bslot" data-b="slot" data-i="' + slot + '" aria-pressed="' + (arr.picked === slot) + '" aria-label="' + label + '">' +
+          (arr.urls[p] ? '<img alt="" src="' + arr.urls[p] + '">' : '<span>' + label + '</span>') + '</button>';
+      }).join('');
+      arr.el.innerHTML = '<div class="bpose">Tap two photos to swap them</div><div class="bgrid">' + cells + '</div>' +
+        '<div class="bbtns"><button class="btn" data-b="keep">Save layout</button><button class="btn ghost" data-b="reset">Reset</button>' +
+        '<button class="btn ghost" data-b="cancel">Cancel</button></div>';
+    }
+
+    function onArrange(e) {
+      var b = e.target.closest('[data-b]');
+      if (!b || !arr || arr.saving) return;
+      var a = b.dataset.b;
+      if (a === 'cancel') { closeArrange(); return; }
+      if (a === 'keep') { saveArrange(); return; }
+      if (a === 'reset') { arr.order = DEFAULT_LAYOUT.split('').map(Number); arr.picked = -1; }
+      else {
+        var n = Number(b.dataset.i);
+        if (arr.picked < 0) arr.picked = n;
+        else {
+          var t = arr.order[n]; arr.order[n] = arr.order[arr.picked]; arr.order[arr.picked] = t;
+          arr.picked = -1;
+        }
+      }
+      paintArrange();
+    }
+
+    function saveArrange() {
+      var c = arr;
+      c.saving = true;
+      Promise.resolve(client().from('booth_rounds').update({ layout: c.order.join('') }).eq('id', c.id)).then(function (r) {
+        if (r.error) throw r.error;
+        if (arr === c) closeArrange();
+        dropStrip(c.id); delete B.failed[c.id];
+        toast('Saved 📸');
+        return load();
+      }).catch(function () {
+        c.saving = false;
+        toast('Could not save that. Try again.');
+      });
+    }
+
     /* ---------- actions ---------- */
     function newRound() { openCam(''); }
 
@@ -517,6 +621,7 @@
       if (name === 'booth-new') newRound();
       else if (name === 'booth-take') openCam(id);
       else if (name === 'booth-edit') openEdit(id);
+      else if (name === 'booth-move') openArrange(id);
       else if (name === 'booth-save') save(id);
       else if (name === 'booth-del') remove(id);
       else if (name === 'booth-retry') { delete B.failed[id]; compose(id); rerender(); }
